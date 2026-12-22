@@ -39,7 +39,15 @@ type fileState struct {
 type prior struct {
 	hash    string
 	tracked bool
+	// plain is the text line counts are worked out against, when hasPlain says
+	// an encrypted session knew it.
+	plain    string
+	hasPlain bool
 }
+
+// errSessionReplaced means the server had lost the session and created it anew
+// and empty, so everything has to be uploaded again.
+var errSessionReplaced = errors.New("the server no longer had this session")
 
 // flush syncs one batch of changed paths. The watcher only says a path may
 // have changed; comparing content hashes here decides what actually did.
@@ -56,6 +64,10 @@ func (b *Broadcast) flush(ctx context.Context, paths []string) {
 	}
 	if resync {
 		go b.watcher.Rescan()
+	}
+	if b.replaced.Load() {
+		b.restore(ctx, paths)
+		return
 	}
 	if b.rescan.Swap(false) || resync {
 		paths = append(paths, slices.Collect(maps.Keys(b.hashes))...)
@@ -86,6 +98,11 @@ func (b *Broadcast) flush(ctx context.Context, paths []string) {
 				changes[j] = Change{Path: e.Path, Type: e.ChangeType}
 			}
 			b.events.Synced(Checkpoint{Seq: b.checkpoints.Add(1), Changes: changes, Bytes: sent})
+		case errors.Is(err, errSessionReplaced):
+			rest := slices.Concat(chunks[i:]...)
+			b.rollback(rest, priors)
+			b.restore(ctx, pathsOf(rest))
+			return
 		case api.IsPermanent(err):
 			// Retrying cannot fix a rejected payload. Forget it was synced so a
 			// later save of these files tries again, and carry on.
@@ -96,26 +113,71 @@ func (b *Broadcast) flush(ctx context.Context, paths []string) {
 			// the edits sync once it is back.
 			rest := slices.Concat(chunks[i:]...)
 			b.rollback(rest, priors)
-			retry := make([]string, len(rest))
-			for j, e := range rest {
-				retry[j] = e.Path
-			}
-			b.batcher.Add(retry...)
+			b.batcher.Add(pathsOf(rest)...)
 			b.setOnline(false)
 			return
 		}
 	}
 }
 
+// restore uploads the whole project to a session the server had lost. When the
+// server cannot be reached it requeues paths, so the next flush tries again.
+func (b *Broadcast) restore(ctx context.Context, paths []string) {
+	tree, _, err := b.scanAndUpload(ctx)
+	switch {
+	case err == nil:
+		b.replaced.Store(false)
+		b.hashes = snapshot.Hashes(tree)
+		b.touchContact()
+		b.setOnline(true)
+		b.events.Info("The server no longer had this session, so the whole project was uploaded again. The link is the same.")
+	case api.IsPermanent(err):
+		b.replaced.Store(false)
+		b.events.Error(fmt.Sprintf("Could not restore the session: %v", err))
+	default:
+		b.batcher.Add(paths...)
+		b.setOnline(false)
+	}
+}
+
+func pathsOf(entries []api.CheckpointEntry) []string {
+	paths := make([]string, len(entries))
+	for i, e := range entries {
+		paths[i] = e.Path
+	}
+	return paths
+}
+
 // rollback restores the sync state entries had before this flush.
 func (b *Broadcast) rollback(entries []api.CheckpointEntry, priors map[string]prior) {
 	for _, e := range entries {
-		if p := priors[e.Path]; p.tracked {
+		p := priors[e.Path]
+		if p.tracked {
 			b.hashes[e.Path] = p.hash
 		} else {
 			delete(b.hashes, e.Path)
 		}
+		b.rollbackPlain(e.Path, p)
 	}
+}
+
+func (b *Broadcast) rollbackPlain(rel string, p prior) {
+	switch {
+	case b.plain == nil:
+	case p.hasPlain:
+		b.plain.put(rel, p.plain)
+	default:
+		b.plain.drop(rel)
+	}
+}
+
+func (b *Broadcast) priorOf(rel string) prior {
+	var p prior
+	p.hash, p.tracked = b.hashes[rel]
+	if b.plain != nil {
+		p.plain, p.hasPlain = b.plain.get(rel)
+	}
+	return p
 }
 
 // counted adds the line counts an encrypted session has to report itself,
@@ -216,22 +278,22 @@ func (b *Broadcast) apply(states []fileState) ([]api.CheckpointEntry, map[string
 	var entries []api.CheckpointEntry
 	priors := make(map[string]prior)
 	for _, st := range states {
-		old, tracked := b.hashes[st.rel]
+		before := b.priorOf(st.rel)
 		switch {
 		case st.err != nil:
 			b.events.Warn(fmt.Sprintf("Failed to read %s: %v", st.rel, st.err))
 			continue
 		case !st.exists:
-			if !tracked {
+			if !before.tracked {
 				continue
 			}
 			delete(b.hashes, st.rel)
 			entries = append(entries, b.deletion(st.rel))
-		case tracked && old == st.file.Hash:
+		case before.tracked && before.hash == st.file.Hash:
 			continue
 		default:
 			change := api.ChangeAdded
-			if tracked {
+			if before.tracked {
 				change = api.ChangeModified
 			}
 			if st.file.Oversize {
@@ -243,7 +305,7 @@ func (b *Broadcast) apply(states []fileState) ([]api.CheckpointEntry, map[string
 			b.hashes[st.rel] = st.file.Hash
 			entries = append(entries, b.counted(st.file.Entry(st.rel, change), st.file))
 		}
-		priors[st.rel] = prior{hash: old, tracked: tracked}
+		priors[st.rel] = before
 	}
 	slices.SortFunc(entries, func(a, b api.CheckpointEntry) int { return cmp.Compare(a.Path, b.Path) })
 	return entries, priors
@@ -277,6 +339,9 @@ func (b *Broadcast) push(ctx context.Context, entries []api.CheckpointEntry) (in
 	// rather than dropping the edits.
 	if reactivateErr := b.reactivate(ctx); reactivateErr != nil {
 		return 0, err
+	}
+	if b.replaced.Load() {
+		return 0, errSessionReplaced
 	}
 	b.events.Info(fmt.Sprintf("Session %s was reactivated.", b.sessionID))
 	return b.opts.Client.PushCheckpoint(ctx, b.token(), upload)

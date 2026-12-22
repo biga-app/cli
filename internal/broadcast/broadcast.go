@@ -148,8 +148,11 @@ type Broadcast struct {
 
 	// hashes maps each synced file to its content hash. After Start it is
 	// only touched by flush, and flushes never overlap.
-	hashes      map[string]string
-	rescan      atomic.Bool
+	hashes map[string]string
+	rescan atomic.Bool
+	// replaced is set when the server created the session anew after losing it,
+	// until the project has been uploaded to it again.
+	replaced    atomic.Bool
 	checkpoints atomic.Int64
 	online      atomic.Bool
 	// lastContact is when the server last accepted a request, in Unix
@@ -595,6 +598,9 @@ func (b *Broadcast) heartbeat(ctx context.Context) {
 			if err = b.reactivate(ctx); err == nil {
 				b.events.Info(fmt.Sprintf("Session %s was reactivated.", b.sessionID))
 			}
+			if b.replaced.Load() {
+				b.watcher.Rescan()
+			}
 		}
 		switch {
 		case ctx.Err() != nil:
@@ -613,13 +619,15 @@ func (b *Broadcast) heartbeat(ctx context.Context) {
 
 // reactivate brings back a session that ended or expired while this
 // broadcast was away. If the retention sweep deleted it, the server creates
-// it afresh under the same ID with a new token, which is saved at once.
+// it afresh and empty under the same ID with a new token, which is saved at
+// once, and the project has to be uploaded again.
 func (b *Broadcast) reactivate(ctx context.Context) error {
 	s, err := b.opts.Client.EnsureSession(ctx, b.sessionID, b.token(), b.input)
 	if err != nil {
 		return err
 	}
 	if b.adopt(s) {
+		b.replaced.Store(true)
 		if err := b.persist(true); err != nil {
 			b.events.Warn(fmt.Sprintf("Could not save the new session token: %v", err))
 		}

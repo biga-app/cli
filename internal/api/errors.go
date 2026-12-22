@@ -36,7 +36,11 @@ func (e *StatusError) Error() string {
 
 // Temporary reports whether retrying the request might succeed.
 func (e *StatusError) Temporary() bool {
-	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+	switch e.StatusCode {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return true
+	}
+	return e.StatusCode >= 500
 }
 
 // UnreachableError reports that the server could not be reached at all:
@@ -82,7 +86,7 @@ func HasStatus(err error, codes ...int) bool {
 }
 
 // IsPermanent reports whether err is a client error that retrying cannot fix:
-// any 4xx response other than 429.
+// any 4xx response other than a timeout, a too-early or a rate limit.
 func IsPermanent(err error) bool {
 	se, ok := errors.AsType[*StatusError](err)
 	return ok && se.StatusCode >= 400 && se.StatusCode < 500 && !se.Temporary()

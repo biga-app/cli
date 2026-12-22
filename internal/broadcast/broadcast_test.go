@@ -55,8 +55,9 @@ type fakeServer struct {
 	limits bigav1.Limits
 	// encrypted records which sessions were created encrypted; ignoreEncrypt
 	// makes the server answer as one that does not know about encryption.
-	encrypted     map[string]bool
-	ignoreEncrypt bool
+	encrypted       map[string]bool
+	ignoreEncrypt   bool
+	missingSessions bool
 }
 
 type snapshotBody struct {
@@ -112,11 +113,15 @@ func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = proto.Unmarshal(body, &put)
 		}
 		s.encrypted[id] = put.GetEncrypted() && !s.ignoreEncrypt
-		token = fmt.Sprintf("bgs_%s_%d", id, len(s.tokens))
+		token = fmt.Sprintf("bgs_%s_%d", id, s.upserts)
 		s.tokens[id] = token
 		s.upserts++
 		s.ended = false
 		writeProto(w, http.StatusCreated, s.grant(id, token))
+		return
+	}
+	if !exists && s.missingSessions {
+		writeError(w, http.StatusNotFound, "not_found", "no such session")
 		return
 	}
 	switch got := r.Header.Get("Authorization"); {
